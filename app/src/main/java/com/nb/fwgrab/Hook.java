@@ -21,26 +21,39 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 九号固件抓取模块 v2
+ * 九号固件抓取模块 v3
  *
- * v1 的问题：hook 了 okhttp3.internal.http.RealInterceptorChain.proceed，
- *   那是 OkHttp 的核心调用链，九号自己也有 OkHttp3Instrument 在 hook，
- *   两者叠加导致 App 所有网络请求失效（界面数据全变 --）。
+ * v2 的问题：直接用 XposedHelpers.findClass("okhttp3.Request", lp.classLoader)。
+ *   九号 2026-12 之后的版本把 classes.dex 做成了「小壳 dex + 大载荷」结构
+ *   （头部 map 只声明 30 个类 / 4895 条字符串，尾部还有 120MB 载荷），
+ *   okhttp 相关类由子 ClassLoader 在运行时加载，父加载器按名字查不到，
+ *   于是每个进程一启动就 ClassNotFoundException，hook 从来没装上。
  *
- * v2 的做法：只 hook 纯读取的位置，绝不拦截/修改调用链。
- *   1) okhttp3.Request.url()  —— 每次读请求 URL 时旁观一下
- *   2) okhttp3.Request$Builder.url(String) —— 兜底
- *   命中 /blueEncrypt/ 才丢进单线程队列异步下载，不阻塞任何调用。
+ * v3 的做法：不按名字找类，改成「类一被加载就挂」。
+ *   1) hook java.lang.ClassLoader.loadClass(String)
+ *        只要返回的 Class 名字是 okhttp3.Request / Request$Builder，
+ *        立刻给它的 url() 挂旁观 hook（幂等，装过就不再装）
+ *   2) hook java.net.URL 的构造器做兜底（有些 SDK 直接拼 URL 对象）
+ *   全程只读，不拦截、不修改任何调用链，不阻塞业务线程。
  */
 public class Hook implements IXposedHookLoadPackage {
 
     private static final String PKG = "cn.ninebot.ninebot";
     private static final String TAG = "NBfirmware";
-    private static final String NEEDLE = "/blueEncrypt/";
+
+    /** 命中任意一条就认为是固件直链 */
+    private static final String[] NEEDLES = {
+            "/blueEncrypt/",
+            "blueEncrypt",
+            "ota-bj.ninebot.com",
+    };
 
     private static File outDir;
-    private static volatile boolean inited = false;
     private static ExecutorService pool;
+
+    private static volatile boolean hookedReq = false;
+    private static volatile boolean hookedBuilder = false;
+    private static volatile boolean sawOkhttp = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
@@ -52,39 +65,152 @@ public class Hook implements IXposedHookLoadPackage {
         if (!outDir.exists()) {
             outDir.mkdirs();
         }
-        logLine("v2 loaded; out=" + outDir.getAbsolutePath());
+        logLine("v3 loaded; out=" + outDir.getAbsolutePath() + "; proc=" + lp.processName);
 
-        // 单线程池：下载串行，绝不占用 App 的线程
         pool = Executors.newSingleThreadExecutor();
 
-        hookRequestUrl(lp.classLoader);
-        logLine("v2 ready");
+        hookClassLoader();
+        hookJavaUrl();
+        logLine("v3 ready (waiting for okhttp3 classes to load)");
     }
 
-    /** 方案 A：旁观 Request.url() 的返回值（纯读，零干扰） */
-    private void hookRequestUrl(final ClassLoader cl) {
+    /** 核心：只要 okhttp3.Request / Request$Builder 被任何 ClassLoader 加载，就挂上去 */
+    private void hookClassLoader() {
         try {
-            Class<?> reqCls = XposedHelpers.findClass("okhttp3.Request", cl);
-            XposedHelpers.findAndHookMethod(reqCls, "url", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        if (hookedReq && hookedBuilder) {
+                            return;
+                        }
+                        Object a0 = p.args != null && p.args.length > 0 ? p.args[0] : null;
+                        if (!(a0 instanceof String)) {
+                            return;
+                        }
+                        String name = (String) a0;
+                        if (!name.startsWith("okhttp3.")) {
+                            return;
+                        }
+                        if (!sawOkhttp) {
+                            sawOkhttp = true;
+                            logLine("see " + name + " loaded");
+                        }
+                        Object r = p.getResult();
+                        if (!(r instanceof Class)) {
+                            return;
+                        }
+                        Class<?> c = (Class<?>) r;
+                        if ("okhttp3.Request".equals(name)) {
+                            hookRequest(c);
+                        } else if ("okhttp3.Request$Builder".equals(name)) {
+                            hookBuilder(c);
+                        }
+                    } catch (Throwable t) {
+                        logLine("loadClass hook err: " + t);
+                    }
+                }
+            });
+            logLine("hooked ClassLoader.loadClass");
+        } catch (Throwable t) {
+            logLine("hook loadClass failed: " + t);
+        }
+    }
+
+    private void hookRequest(Class<?> cls) {
+        if (hookedReq) {
+            return;
+        }
+        hookedReq = true;
+        try {
+            XposedHelpers.findAndHookMethod(cls, "url", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
                     try {
                         Object u = p.getResult();
-                        if (u == null) {
-                            return;
-                        }
-                        String s = u.toString();
-                        if (s != null && s.contains(NEEDLE)) {
-                            onUrl(s);
+                        if (u != null) {
+                            check(u.toString());
                         }
                     } catch (Throwable ignored) {
                     }
                 }
             });
-            logLine("hooked Request.url()");
-            inited = true;
+            logLine("hooked Request.url() [" + cls.getClassLoader() + "]");
         } catch (Throwable t) {
             logLine("hook Request.url failed: " + t);
+        }
+    }
+
+    private void hookBuilder(Class<?> cls) {
+        if (hookedBuilder) {
+            return;
+        }
+        hookedBuilder = true;
+        try {
+            XposedHelpers.findAndHookMethod(cls, "url", String.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        Object a = p.args[0];
+                        if (a != null) {
+                            check(a.toString());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            logLine("hooked Request$Builder.url(String)");
+        } catch (Throwable t) {
+            logLine("hook Builder.url(String) failed: " + t);
+        }
+        try {
+            XposedHelpers.findAndHookMethod(cls, "url", URL.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        Object a = p.args[0];
+                        if (a != null) {
+                            check(a.toString());
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            logLine("hooked Request$Builder.url(URL)");
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 兜底：直接 new URL("...") 的路径 */
+    private void hookJavaUrl() {
+        try {
+            XposedHelpers.findAndHookConstructor(URL.class, String.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        Object a = p.args[0];
+                        if (a instanceof String) {
+                            check((String) a);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            logLine("hooked java.net.URL");
+        } catch (Throwable t) {
+            logLine("hook java.net.URL failed: " + t);
+        }
+    }
+
+    private static void check(String url) {
+        if (url == null || url.length() < 16) {
+            return;
+        }
+        for (String n : NEEDLES) {
+            if (url.contains(n)) {
+                onUrl(url);
+                return;
+            }
         }
     }
 

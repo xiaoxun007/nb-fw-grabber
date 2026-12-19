@@ -130,3 +130,13 @@ saved TFT_0156.bin 1791552 bytes
 - 不收集、不上传任何数据，所有文件只在手机本地
 - 固件是**加密包**，这是九号的正常下发形式，设备侧自行解密；本项目不做解密
 - 直链 24 小时内有效，过期需要重新进 App 固件页触发一次
+
+## v3（2026-12-19）适配九号新版壳 dex
+
+九号出行 App 2026-12 之后的版本把 `classes.dex` 拆成「小壳 dex + 尾部大载荷」，
+okhttp 类由子 ClassLoader 运行时加载，v2 的 `findClass("okhttp3.Request")` 必定抛
+`ClassNotFoundException`，hook 从未装上。
+
+v3 改为 hook `ClassLoader.loadClass(String)`，`okhttp3.Request` /
+`Request$Builder` 一落地就挂 `url()` 旁观 hook，另加 `java.net.URL` 构造器兜底。
+全程只读，不拦截调用链。
